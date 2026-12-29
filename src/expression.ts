@@ -143,17 +143,19 @@ export class CronosExpression implements DateSequence {
       this._next(fromCronosDate);
 
     if (this.missingHour !== "offset" && nextCronosDate && nextDate) {
-      const nextDateNextHourTimestamp = nextCronosDate
-        .copyWith({ hour: nextCronosDate.hour + 1 })
-        .toDate(this.timezone)
-        .getTime();
-      if (nextDateNextHourTimestamp === nextDate.getTime()) {
-        if (this.missingHour === "insert") {
-          return nextCronosDate
-            .copyWith({ minute: 0, second: 0 })
-            .toDate(this.timezone);
+      if (this.isSkippedLocalTime(nextCronosDate)) {
+        // The instant at which the offset changes (start of the gap).
+        const transition = this.gapTransition(nextDate.getTime());
+        if (this.missingHour === "insert" && transition > fromTimestamp) {
+          return new Date(transition);
         }
-        // this.missingHour === 'skip'
+        // this.missingHour === 'skip', or the transition was already returned:
+        // continue with the first occurrence at or after the end of the gap.
+        const gapEnd = CronosDate.fromDate(new Date(transition), this.timezone);
+        const afterGap = this._next(gapEnd, false).date;
+        if (afterGap && afterGap.getTime() > Math.max(fromTimestamp, transition)) {
+          return afterGap;
+        }
         return this._next(nextCronosDate.copyWith({ minute: 59, second: 59 }))
           .date;
       }
@@ -186,6 +188,50 @@ export class CronosExpression implements DateSequence {
       cronosDate: nextDate,
       date: nextDate ? nextDate.toDate(this.timezone) : null,
     };
+  }
+
+  /**
+   * Whether a local time does not exist because the clock jumped forward.
+   */
+  private isSkippedLocalTime(date: CronosDate) {
+    const roundTrip = CronosDate.fromDate(
+      date.toDate(this.timezone),
+      this.timezone
+    );
+    return (
+      roundTrip.year !== date.year ||
+      roundTrip.month !== date.month ||
+      roundTrip.day !== date.day ||
+      roundTrip.hour !== date.hour ||
+      roundTrip.minute !== date.minute ||
+      roundTrip.second !== date.second
+    );
+  }
+
+  /**
+   * Given a timestamp at or after a forward offset change, returns the
+   * timestamp of that change.
+   */
+  private gapTransition(timestamp: number) {
+    const offsetAt = (ts: number) =>
+      this.timezone
+        ? this.timezone["offset"](ts)
+        : -new Date(ts).getTimezoneOffset();
+    const target = offsetAt(timestamp);
+    let hi = timestamp - (timestamp % 1000);
+    let lo = hi - 2 * hourinms;
+    const limit = hi - 48 * hourinms;
+    while (lo > limit && offsetAt(lo) === target) {
+      lo -= 2 * hourinms;
+    }
+    if (offsetAt(lo) === target) return hi;
+    // Invariant: offsetAt(lo) !== target, offsetAt(hi) === target
+    while (hi - lo > 1000) {
+      const mid = lo + Math.floor((hi - lo) / 2000) * 1000;
+      if (offsetAt(mid) === target) hi = mid;
+      else lo = mid;
+    }
+    return hi;
   }
 
   nextNDates(afterDate: Date = new Date(), n: number = 5) {
